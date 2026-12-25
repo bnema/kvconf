@@ -2,6 +2,7 @@ package kvconf
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -15,9 +16,13 @@ import (
 // DefaultDebounce is the quiet time Watch waits for after a change.
 const DefaultDebounce = 100 * time.Millisecond
 
-// retryMissing is how often a missing directory is looked for again, in
-// case its creation was not seen.
+// retryMissing is how often a missing directory is looked for again, when
+// its creation may go unseen.
 const retryMissing = 2 * time.Second
+
+// maxInstalls bounds how often the watches are installed in a row while the
+// directories keep changing. Past it, the next look is after retryMissing.
+const maxInstalls = 5
 
 // WatchOptions controls Watch.
 type WatchOptions struct {
@@ -53,7 +58,14 @@ func (o *WatchOptions) debounce() time.Duration {
 // watches the parent directory, so editors that save by renaming a new file
 // over the old one are seen. It follows symlinks and watches each link of
 // the chain, so a dotfile-managed config is seen at its target and a
-// retargeted link is followed. A missing directory is waited for.
+// retargeted link is followed.
+//
+// A missing directory is waited for. On Linux its closest existing ancestor
+// reports the creation, so an idle Watch never wakes up; the directory is
+// looked for every 2 seconds only while something hides it from inotify, such
+// as an ancestor that cannot be searched. The other systems always look every
+// 2 seconds. Changes that inotify does not report (made by another host on a
+// network file system, or by a mount) need Poll.
 //
 // The send never blocks: give out a buffer of 1, and a pending value already
 // means "changed". Watch returns nil when ctx ends, or an error when the OS
@@ -69,12 +81,17 @@ func Watch(ctx context.Context, path string, opts WatchOptions, out chan<- struc
 	} else if b, err = newNative(); err != nil {
 		return err
 	}
+	return watch(ctx, b, path, opts, out)
+}
+
+// watch is Watch on the backend b, which it closes.
+func watch(ctx context.Context, b backend, path string, opts WatchOptions, out chan<- struct{}) error {
 	defer b.close() //nolint:errcheck // nothing to report once watching ends
 	stop := context.AfterFunc(ctx, b.wake)
 	defer stop()
 
-	w := &watcher{path: path, dir: opts.Dir, stamps: map[string]stamp{}}
-	missing, _, err := w.rewatchChanged(b)
+	w := &watcher{path: path, dir: opts.Dir, exact: b.exact(), stamps: map[string]stamp{}}
+	again, _, err := w.rewatchChanged(b)
 	if err != nil {
 		return err
 	}
@@ -83,7 +100,7 @@ func Watch(ctx context.Context, path string, opts WatchOptions, out chan<- struc
 	}
 	debounce := opts.debounce()
 	var pending, retry time.Time
-	if missing {
+	if again {
 		retry = time.Now().Add(retryMissing)
 	}
 	var evs []event
@@ -111,11 +128,11 @@ func Watch(ctx context.Context, path string, opts WatchOptions, out chan<- struc
 		}
 		if rewatch {
 			changed := false
-			if missing, changed, err = w.rewatchChanged(b); err != nil {
+			if again, changed, err = w.rewatchChanged(b); err != nil {
 				return err
 			}
 			relevant = relevant || changed
-			if missing && retry.IsZero() {
+			if again && retry.IsZero() {
 				retry = now.Add(retryMissing)
 			}
 		}
@@ -148,6 +165,10 @@ type backend interface {
 	wait(timeout time.Duration, evs []event) ([]event, error)
 	// wake makes the current or next wait return. Safe for concurrent use.
 	wake()
+	// exact reports whether, once set returned, nothing created, removed or
+	// renamed in a watched directory goes unreported: a missing directory
+	// then needs no periodic look.
+	exact() bool
 	close() error
 }
 
@@ -163,8 +184,10 @@ type target struct {
 	next string
 	// paths are dir joined with names and next, computed once.
 	paths []string
-	// moved lists watched child directories whose rename must move the
-	// watches (Windows does not report a watched directory's own rename).
+	// moved lists watched child directories whose rename or removal must
+	// move the watches: Windows does not report a watched directory's own
+	// rename, and Linux reports its removal only once nobody has it open.
+	// A target with nothing but a dir matters only for its own rename.
 	moved []string
 }
 
@@ -202,6 +225,7 @@ func visible(name string) bool {
 type watcher struct {
 	path    string
 	dir     bool
+	exact   bool // the backend's exact
 	targets []*target
 	chain   []string
 	stamps  map[string]stamp
@@ -309,6 +333,16 @@ func (w *watcher) plan() (targets []*target, files []string) {
 	if w.dir {
 		files = []string{w.path}
 		add(w.path, "", true)
+		if w.exact && !isDir(w.path) {
+			// A dangling link: wait for its target, or for another link.
+			files = chain(w.path)
+			for _, f := range files[:len(files)-1] {
+				if _, err := os.Readlink(f); err == nil {
+					add(filepath.Dir(f), filepath.Base(f), false)
+				}
+			}
+			add(files[len(files)-1], "", true)
+		}
 	} else {
 		files = chain(w.path)
 		for _, f := range files {
@@ -323,27 +357,107 @@ func (w *watcher) plan() (targets []*target, files []string) {
 			}
 		}
 	}
+	if w.exact && waiting(targets) {
+		// The missing directory may also appear because an ancestor of a
+		// watched one is replaced, which says nothing in the latter: watch
+		// them all, up to the root. An ancestor is only removed once empty,
+		// so only the removal of the watched directory itself matters.
+		for _, t := range slices.Clone(targets) {
+			child := t.dir
+			for parent := filepath.Dir(child); parent != child; parent = filepath.Dir(child) {
+				p := get(parent)
+				if child == t.dir {
+					p.moved = append(p.moved, filepath.Base(child))
+				}
+				child = parent
+			}
+		}
+	}
 	return targets, files
 }
 
-// rewatchChanged installs the watches again and reports whether the watched
+// waiting reports whether a wanted directory is missing.
+func waiting(targets []*target) bool {
+	return slices.ContainsFunc(targets, func(t *target) bool { return t.next != "" })
+}
+
+// hidden reports whether a missing directory could appear without an event
+// in targets.
+func hidden(targets []*target, files []string) bool {
+	if !waiting(targets) {
+		return false
+	}
+	for _, t := range targets {
+		if t.next == "" {
+			continue
+		}
+		// It may exist already, in a directory that cannot be searched.
+		if _, err := os.Lstat(filepath.Join(t.dir, t.next)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	for _, f := range files {
+		// chain resolves "link/../name" by its text, the system does not.
+		if link, err := os.Readlink(f); err == nil && climbs(link) {
+			return true
+		}
+	}
+	return false
+}
+
+// climbs reports whether path has a ".." after a name.
+func climbs(path string) bool {
+	named := false
+	for part := range strings.SplitSeq(path, string(filepath.Separator)) {
+		switch part {
+		case "", ".":
+		case "..":
+			if named {
+				return true
+			}
+		default:
+			named = true
+		}
+	}
+	return false
+}
+
+// rewatchChanged installs the watches again. It reports whether to look
+// again later, because a creation may go unseen, and whether the watched
 // files changed meanwhile: a link was retargeted, a missing directory
 // appeared, or a file changed while it was not watched.
-func (w *watcher) rewatchChanged(b backend) (missing, changed bool, err error) {
+func (w *watcher) rewatchChanged(b backend) (again, changed bool, err error) {
 	targets, files := w.plan()
+	for i := 1; ; i++ {
+		if again, err = b.set(targets); err != nil {
+			return again, false, err
+		}
+		if !w.exact {
+			again = again || waiting(targets)
+			break
+		}
+		// What changed before the watches were installed sent no event: they
+		// are right only if the same plan still holds.
+		newTargets, newFiles := w.plan()
+		if slices.Equal(files, newFiles) && sameTargets(targets, newTargets) {
+			again = again || hidden(targets, files)
+			break
+		}
+		if i == maxInstalls {
+			again = true
+			break
+		}
+		targets, files = newTargets, newFiles
+	}
 	changed = w.chain != nil && !slices.Equal(files, w.chain) || !sameTargets(targets, w.targets)
 	w.targets, w.chain = targets, files
-	missing, err = b.set(targets)
-	for _, t := range targets {
-		missing = missing || t.next != ""
-	}
 	old := w.stamps
 	w.stamps = make(map[string]stamp, len(old))
 	for _, t := range targets {
 		w.stampsChanged(t)
 	}
 	changed = changed || !maps.Equal(old, w.stamps)
-	return missing, changed, err
+	return again, changed, nil
 }
 
 func sameTargets(a, b []*target) bool {
@@ -396,7 +510,8 @@ func (w *watcher) classify(evs []event) (relevant, rewatch, recheck bool) {
 			recheck = recheck || ev.moved && runtime.GOOS == "windows"
 		}
 	}
-	if relinked && !rewatch && !w.dir && !slices.Equal(chain(w.path), w.chain) {
+	// In Dir mode a longer chain is a dangling link's.
+	if relinked && !rewatch && (!w.dir || len(w.chain) > 1) && !slices.Equal(chain(w.path), w.chain) {
 		rewatch = true // a link points elsewhere now
 	}
 	return relevant, rewatch, recheck

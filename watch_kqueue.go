@@ -137,6 +137,9 @@ func (k *kqueue) wake() {
 	_, _ = syscall.Write(k.wakeW, []byte{0})
 }
 
+// exact is false: the periodic look for a missing directory stays.
+func (k *kqueue) exact() bool { return false }
+
 func (k *kqueue) close() error {
 	for fd := range k.fds {
 		syscall.Close(fd)

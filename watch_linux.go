@@ -3,6 +3,7 @@ package kvconf
 import (
 	"errors"
 	"os"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -13,10 +14,12 @@ import (
 // through the Go runtime poller, so a wait costs no thread and is woken by a
 // read deadline.
 type inotify struct {
-	f     *os.File
-	fd    int
-	dirs  map[int32]string // watch descriptor -> directory
-	wds   map[string]int32
+	f  *os.File
+	fd int
+	// dirs maps a watch descriptor to its directory: several paths when
+	// links lead to the same one.
+	dirs  map[int32][]string
+	masks map[string]uint32 // directory -> events asked for
 	buf   []byte
 	woken atomic.Bool
 	// names interns event names: the same few files change again and again.
@@ -27,7 +30,27 @@ const movedMask = syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_MOVED_FROM 
 
 const inotifyMask = syscall.IN_CLOSE_WRITE | syscall.IN_MODIFY | syscall.IN_ATTRIB |
 	syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO |
-	syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF | syscall.IN_ONLYDIR
+	selfMask
+
+// selfMask is for an ancestor that matters only for its own rename: what
+// happens inside it wakes nobody.
+const selfMask = syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF | syscall.IN_ONLYDIR
+
+// maskOf asks for no more than t needs: every event wakes the program, and an
+// ancestor such as ~/.config is written to all the time.
+func maskOf(t *target) uint32 {
+	if t.all || len(t.names) > 0 {
+		return inotifyMask
+	}
+	mask := uint32(selfMask)
+	if t.next != "" {
+		mask |= syscall.IN_CREATE | syscall.IN_MOVED_TO
+	}
+	if len(t.moved) > 0 {
+		mask |= syscall.IN_DELETE
+	}
+	return mask
+}
 
 func newNative() (backend, error) {
 	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
@@ -37,45 +60,56 @@ func newNative() (backend, error) {
 	return &inotify{
 		f:     os.NewFile(uintptr(fd), "inotify"),
 		fd:    fd,
-		dirs:  map[int32]string{},
-		wds:   map[string]int32{},
+		dirs:  map[int32][]string{},
+		masks: map[string]uint32{},
 		buf:   make([]byte, 16<<10),
 		names: map[string]string{},
 	}, nil
 }
 
 func (in *inotify) set(targets []*target) (missing bool, err error) {
-	want := make(map[string]bool, len(targets))
+	masks := make(map[string]uint32, len(targets))
 	for _, t := range targets {
-		want[t.dir] = true
+		masks[t.dir] = maskOf(t)
 	}
 	// Keep unchanged watches: removing one queues an IN_IGNORED.
-	for dir, wd := range in.wds {
-		if !want[dir] {
+	for wd, dirs := range in.dirs {
+		if slices.ContainsFunc(dirs, func(dir string) bool { return masks[dir] != in.masks[dir] }) {
 			_, _ = syscall.InotifyRmWatch(in.fd, uint32(wd))
-			delete(in.wds, dir)
 			delete(in.dirs, wd)
 		}
 	}
-	for dir := range want {
+	old := in.dirs
+	in.dirs, in.masks = make(map[int32][]string, len(targets)), masks
+	// Parents first: a directory replaced after its own watch is installed
+	// is then reported by the watches above it.
+	targets = slices.Clone(targets)
+	slices.SortStableFunc(targets, func(a, b *target) int { return len(a.dir) - len(b.dir) })
+	for _, t := range targets {
 		// Always add: a directory renamed away and replaced keeps its path
 		// but not its inode, and adding returns the watch of the current
-		// one (the same descriptor when nothing moved).
-		wd, err := syscall.InotifyAddWatch(in.fd, dir, inotifyMask)
-		if old, ok := in.wds[dir]; ok && (err != nil || old != int32(wd)) {
-			_, _ = syscall.InotifyRmWatch(in.fd, uint32(old))
-			delete(in.wds, dir)
-			delete(in.dirs, old)
-		}
-		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+		// one (the same descriptor when nothing moved). IN_MASK_ADD: two
+		// paths may lead to one directory and want different events.
+		mask := masks[t.dir]
+		wd, err := syscall.InotifyAddWatch(in.fd, t.dir, mask|syscall.IN_MASK_ADD)
+		switch {
+		case err == nil:
+			in.dirs[int32(wd)] = append(in.dirs[int32(wd)], t.dir)
+		case errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR):
 			missing = true
-			continue
-		}
-		if err != nil {
+		case t.all || t.next != "" || len(t.names) > 0:
 			return missing, os.NewSyscallError("inotify_add_watch", err)
+		case errors.Is(err, syscall.EACCES):
+			// An ancestor this user cannot read, like a /home of mode 711,
+			// is not worth a periodic look: others own it.
+		default:
+			missing = true // out of watches: look again later
 		}
-		in.wds[dir] = int32(wd)
-		in.dirs[int32(wd)] = dir
+	}
+	for wd := range old {
+		if in.dirs[wd] == nil {
+			_, _ = syscall.InotifyRmWatch(in.fd, uint32(wd))
+		}
 	}
 	return missing, nil
 }
@@ -110,7 +144,7 @@ func (in *inotify) wait(timeout time.Duration, evs []event) ([]event, error) {
 			evs = append(evs, event{}) // events were lost: check everything
 			continue
 		}
-		dir, ok := in.dirs[ev.Wd]
+		dirs, ok := in.dirs[ev.Wd]
 		if !ok {
 			continue // a watch we removed
 		}
@@ -120,9 +154,6 @@ func (in *inotify) wait(timeout time.Duration, evs []event) ([]event, error) {
 				_, _ = syscall.InotifyRmWatch(in.fd, uint32(ev.Wd))
 			}
 			delete(in.dirs, ev.Wd)
-			if in.wds[dir] == ev.Wd {
-				delete(in.wds, dir)
-			}
 			evs = append(evs, event{})
 			continue
 		}
@@ -130,7 +161,9 @@ func (in *inotify) wait(timeout time.Duration, evs []event) ([]event, error) {
 			name = name[:len(name)-1]
 		}
 		if len(name) > 0 {
-			evs = append(evs, event{dir: dir, name: in.intern(name), moved: ev.Mask&movedMask != 0})
+			for _, dir := range dirs {
+				evs = append(evs, event{dir: dir, name: in.intern(name), moved: ev.Mask&movedMask != 0})
+			}
 		}
 	}
 	return evs, nil
@@ -152,5 +185,7 @@ func (in *inotify) wake() {
 	in.woken.Store(true)
 	_ = in.f.SetReadDeadline(time.Now())
 }
+
+func (in *inotify) exact() bool { return true }
 
 func (in *inotify) close() error { return in.f.Close() }

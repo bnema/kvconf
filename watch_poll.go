@@ -47,4 +47,6 @@ func (p *poller) wake() {
 	}
 }
 
+func (p *poller) exact() bool { return false }
+
 func (p *poller) close() error { return nil }

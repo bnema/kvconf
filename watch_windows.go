@@ -207,6 +207,9 @@ func (w *winWatch) wait(timeout time.Duration, evs []event) ([]event, error) {
 
 func (w *winWatch) wake() { procSetEvent.Call(uintptr(w.wakeEv)) }
 
+// exact is false: a removed directory may linger unreported.
+func (w *winWatch) exact() bool { return false }
+
 func (w *winWatch) close() error {
 	w.closeDirs()
 	return syscall.CloseHandle(w.wakeEv)
