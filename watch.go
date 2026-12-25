@@ -63,8 +63,8 @@ func (o *WatchOptions) debounce() time.Duration {
 // A missing directory is waited for. On Linux its closest existing ancestor
 // reports the creation, so an idle Watch never wakes up; the directory is
 // looked for every 2 seconds only while something hides it from inotify, such
-// as an ancestor that cannot be searched. The other systems always look every
-// 2 seconds. Changes that inotify does not report (made by another host on a
+// as an ancestor that cannot be searched or a lack of inotify watches. The
+// other systems always look every 2 seconds. Changes that inotify does not report (made by another host on a
 // network file system, or by a mount) need Poll.
 //
 // The send never blocks: give out a buffer of 1, and a pending value already

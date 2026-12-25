@@ -147,6 +147,11 @@ func startSpy(e *watchEnv, bc backendCase, dir bool, beforeSet func(n int)) *spy
 		b, err = newNative()
 		must(e.t, err)
 	}
+	return startSpyOn(e, b, dir, beforeSet)
+}
+
+func startSpyOn(e *watchEnv, b backend, dir bool, beforeSet func(n int)) *spy {
+	e.t.Helper()
 	s := &spy{backend: b, beforeSet: beforeSet, inject: make(chan event, 1), news: make(chan struct{}, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)

@@ -20,6 +20,7 @@ type inotify struct {
 	// links lead to the same one.
 	dirs  map[int32][]string
 	masks map[string]uint32 // directory -> events asked for
+	add   func(fd int, dir string, mask uint32) (int, error)
 	buf   []byte
 	woken atomic.Bool
 	// names interns event names: the same few files change again and again.
@@ -52,6 +53,9 @@ func maskOf(t *target) uint32 {
 	return mask
 }
 
+// needed reports whether t has a purpose other than an ancestor's own rename.
+func needed(t *target) bool { return t.all || t.next != "" || len(t.names) > 0 }
+
 func newNative() (backend, error) {
 	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
 	if err != nil {
@@ -62,6 +66,7 @@ func newNative() (backend, error) {
 		fd:    fd,
 		dirs:  map[int32][]string{},
 		masks: map[string]uint32{},
+		add:   syscall.InotifyAddWatch,
 		buf:   make([]byte, 16<<10),
 		names: map[string]string{},
 	}, nil
@@ -85,19 +90,31 @@ func (in *inotify) set(targets []*target) (missing bool, err error) {
 	// is then reported by the watches above it.
 	targets = slices.Clone(targets)
 	slices.SortStableFunc(targets, func(a, b *target) int { return len(a.dir) - len(b.dir) })
+	allNeeded := !slices.ContainsFunc(targets, func(t *target) bool { return !needed(t) })
 	for _, t := range targets {
 		// Always add: a directory renamed away and replaced keeps its path
 		// but not its inode, and adding returns the watch of the current
 		// one (the same descriptor when nothing moved). IN_MASK_ADD: two
 		// paths may lead to one directory and want different events.
 		mask := masks[t.dir]
-		wd, err := syscall.InotifyAddWatch(in.fd, t.dir, mask|syscall.IN_MASK_ADD)
+		wd, err := in.add(in.fd, t.dir, mask|syscall.IN_MASK_ADD)
 		switch {
 		case err == nil:
 			in.dirs[int32(wd)] = append(in.dirs[int32(wd)], t.dir)
 		case errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR):
 			missing = true
-		case t.all || t.next != "" || len(t.names) > 0:
+		case errors.Is(err, syscall.ENOSPC) && needed(t) && (len(old) > 0 || !allNeeded):
+			// Out of watches: give up those of the ancestors, which the
+			// periodic look replaces, and start again.
+			for _, dirs := range [...]map[int32][]string{old, in.dirs} {
+				for wd := range dirs {
+					_, _ = syscall.InotifyRmWatch(in.fd, uint32(wd))
+				}
+			}
+			clear(in.dirs)
+			_, err = in.set(slices.DeleteFunc(targets, func(t *target) bool { return !needed(t) }))
+			return true, err
+		case needed(t):
 			return missing, os.NewSyscallError("inotify_add_watch", err)
 		case errors.Is(err, syscall.EACCES):
 			// An ancestor this user cannot read, like a /home of mode 711,
