@@ -63,8 +63,9 @@ func (o *WatchOptions) debounce() time.Duration {
 // A missing directory is waited for. On Linux its closest existing ancestor
 // reports the creation, so an idle Watch never wakes up; the directory is
 // looked for every 2 seconds only while something hides it from inotify, such
-// as an ancestor that cannot be searched or a lack of inotify watches. The
-// other systems always look every 2 seconds. Changes that inotify does not report (made by another host on a
+// as an ancestor that cannot be searched or a lack of inotify watches, and
+// once more after it appeared. The other systems look every 2 seconds until
+// it appears. Changes that inotify does not report (made by another host on a
 // network file system, or by a mount) need Poll.
 //
 // The send never blocks: give out a buffer of 1, and a pending value already
@@ -428,6 +429,7 @@ func climbs(path string) bool {
 // appeared, or a file changed while it was not watched.
 func (w *watcher) rewatchChanged(b backend) (again, changed bool, err error) {
 	targets, files := w.plan()
+	waited := waiting(w.targets)
 	for i := 1; ; i++ {
 		if again, err = b.set(targets); err != nil {
 			return again, false, err
@@ -447,7 +449,13 @@ func (w *watcher) rewatchChanged(b backend) (again, changed bool, err error) {
 			again = true
 			break
 		}
+		waited = waited || waiting(targets)
 		targets, files = newTargets, newFiles
+	}
+	if w.exact && waited && !waiting(targets) {
+		// The ancestors are not watched any more, but whoever creates the
+		// directory may still be moving them: look once more.
+		again = true
 	}
 	changed = w.chain != nil && !slices.Equal(files, w.chain) || !sameTargets(targets, w.targets)
 	w.targets, w.chain = targets, files

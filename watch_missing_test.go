@@ -2,11 +2,14 @@ package kvconf
 
 import (
 	"context"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -462,6 +465,136 @@ func TestWatchMissingRace(t *testing.T) {
 				s.untilWatched(e, "top/a/b/config")
 			})
 		}
+	}
+}
+
+// The ancestors of a directory that has just appeared may still be moving:
+// they are looked at once more, then never again.
+func TestWatchAppeared(t *testing.T) {
+	watching := func(st spyState) bool { return len(st.next) == 0 && len(st.files) > 0 }
+	for _, bc := range backends() {
+		t.Run(bc.name+"/one look then no timer", func(t *testing.T) {
+			t.Parallel()
+			e := newWatchEnv(t, "a/config")
+			s := startSpy(e, bc, false, nil)
+			if !s.exact() {
+				t.Skip("this backend always looks again")
+			}
+			s.untilMissing(e, "a")
+			e.mkdir("a")
+			first := s.until(t, "watching with a look planned", func(st spyState) bool {
+				return watching(st) && st.timeout > 0
+			})
+			last := s.untilWithin(t, "watching without a timer", lateWait, func(st spyState) bool {
+				return watching(st) && st.timeout < 0
+			})
+			if last.sets != first.sets+1 {
+				t.Fatalf("watches installed %d more times, want 1", last.sets-first.sets)
+			}
+		})
+		t.Run(bc.name+"/created while the watches are installed", func(t *testing.T) {
+			t.Parallel()
+			e := newWatchEnv(t, "a/config")
+			s := startSpy(e, bc, false, func(n int) {
+				if n == 1 {
+					e.mkdir("a")
+				}
+			})
+			if s.exact() {
+				s.until(t, "watching with a look planned", func(st spyState) bool {
+					return watching(st) && st.timeout > 0
+				})
+			}
+		})
+		t.Run(bc.name+"/replaced from above", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("a directory in use cannot be replaced")
+			}
+			t.Parallel()
+			e := newWatchEnv(t, "a/b/config")
+			s := startSpy(e, bc, false, nil)
+			s.untilMissing(e, "a")
+			e.mkdir("a/b")
+			s.until(t, "watching", watching)
+			select {
+			case <-e.out: // the creation, already reported
+			default:
+			}
+			var seen atomic.Value
+			go e.follow(&seen)
+			e.rename("a", "old")
+			e.write("a/b/config", "last")
+			e.expectSeen(&seen, "last")
+		})
+	}
+}
+
+// follow reads the file at each report, like a program that reloads it.
+func (e *watchEnv) follow(seen *atomic.Value) {
+	for {
+		select {
+		case <-e.out:
+			if b, err := os.ReadFile(e.path); err == nil {
+				seen.Store(string(b))
+			}
+		case <-e.t.Context().Done():
+			return
+		}
+	}
+}
+
+func (e *watchEnv) expectSeen(seen *atomic.Value, want string) {
+	e.t.Helper()
+	for deadline := time.Now().Add(lateWait); seen.Load() != want; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			e.t.Fatalf("last content seen %v, want %q", seen.Load(), want)
+		}
+	}
+}
+
+// Whatever happens to the directories while they appear, the last content
+// written is seen. All the trees share one timeline, shorter than
+// retryMissing, to keep the test short.
+func TestWatchAppearedRandom(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a directory in use cannot be replaced")
+	}
+	const trees, steps = 40, 12
+	for _, bc := range backends() {
+		t.Run(bc.name, func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(1, 2))
+			envs := make([]*watchEnv, trees)
+			seen := make([]atomic.Value, trees)
+			for i := range envs {
+				envs[i] = newWatchEnv(t, "a/b/config")
+				startSpy(envs[i], bc, false, nil)
+				go envs[i].follow(&seen[i])
+			}
+			for step := range steps {
+				for _, e := range envs {
+					switch rng.IntN(5) {
+					case 0:
+						e.mkdir("a")
+					case 1:
+						e.mkdir("a/b")
+					case 2, 3:
+						// Fails when there is nothing to move, like a user's.
+						from := []string{"a", "a/b"}[rng.IntN(2)]
+						_ = os.Rename(filepath.Join(e.dir, from), filepath.Join(e.dir, "old"+strconv.Itoa(step)))
+					case 4:
+						e.write("a/b/config", strconv.Itoa(step))
+					}
+				}
+				time.Sleep(time.Duration(rng.IntN(100)) * time.Millisecond)
+			}
+			for _, e := range envs {
+				e.write("a/b/config", "last")
+			}
+			for i, e := range envs {
+				e.expectSeen(&seen[i], "last")
+			}
+		})
 	}
 }
 
